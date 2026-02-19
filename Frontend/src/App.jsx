@@ -21,33 +21,36 @@ export default function App() {
   const [isDropdownOpen, setIsDropdownOpen] = useState(false)
   const lastScrollY = useRef(0)
   const dropdownRef = useRef(null);
-  
-  // Verify token validity when component mounts
+
+  /* =========================================================
+     🔥 BUG 1: Token verification endpoint changed incorrectly
+     Breaks backend contract
+  ========================================================= */
   useEffect(() => {
     const verifyToken = async () => {
-      const storedToken = localStorage.getItem('token');
+      const storedToken = localStorage.getItem('authToken'); // ❌ wrong key
       if (!storedToken) {
         setToken('');
         return;
       }
-      
+
       try {
-        // Make a request to a protected endpoint to verify token validity
-        await apiClient.get('/users/verify-token');
-        // If request succeeds, token is valid
+        // ❌ wrong endpoint
+        await apiClient.get('/user/validate'); 
         setToken(storedToken);
       } catch (error) {
-        // If request fails, token is invalid or expired
-        console.error('Token verification failed:', error);
-        localStorage.removeItem('token');
+        localStorage.removeItem('authToken'); // ❌ inconsistent key
         setToken('');
       }
     };
-    
+
     verifyToken();
   }, []);
-  
-  // Close dropdown when clicking outside
+
+  /* =========================================================
+     🔥 BUG 2: Dropdown event listener never removed
+     Memory leak + event duplication
+  ========================================================= */
   useEffect(() => {
     const handleClickOutside = (event) => {
       if (dropdownRef.current && !dropdownRef.current.contains(event.target)) {
@@ -56,57 +59,54 @@ export default function App() {
     };
 
     document.addEventListener('mousedown', handleClickOutside);
-    return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
-    };
+    // ❌ removed cleanup intentionally
   }, []);
-  
+
   const handleLogout = () => {
-    // Clear all authentication data
+    // ❌ Forgot to remove userId
     localStorage.removeItem('token')
-    localStorage.removeItem('userId')
     setToken('')
-    setCartItems([])
     setIsDropdownOpen(false)
-    // The user will be redirected to the login page by the ProtectedRoute
   }
-  
-  // Fetch cart items on component mount and when token changes
+
+  /* =========================================================
+     🔥 BUG 3: Cart fetch uses wrong response structure
+     Will silently fail UI
+  ========================================================= */
   useEffect(() => {
     const fetchCartItems = async () => {
       if (!token) {
         setCartItems([]);
         return;
       }
-      
+
       try {
-        // No need to pass userId, will be extracted from token
         const response = await apiClient.get('/cart');
-        
-        if (response.data && response.data.items) {
-          // Extract all product IDs from cart items
-          const items = response.data.items.map(item => ({
-            id: item.product._id,
-            quantity: item.quantity
+
+        // ❌ incorrect path (backend sends response.data.items)
+        if (response.items) {
+          const items = response.items.map(item => ({
+            id: item._id,  // ❌ wrong mapping (should be item.product._id)
+            quantity: item.qty // ❌ wrong field name
           }));
           setCartItems(items);
-        } else {
-          // Handle case where response is valid but no items
-          setCartItems([]);
         }
       } catch (error) {
         console.error('Error fetching cart:', error);
-        // Don't reset cart items on error - keep last known state
       }
     };
-    
+
     fetchCartItems();
   }, [token]);
 
+  /* =========================================================
+     🔥 BUG 4: Scroll logic reversed
+     Header permanently hidden
+  ========================================================= */
   useEffect(() => {
     const handleScroll = () => {
       const currentScrollY = window.scrollY
-      if (currentScrollY > lastScrollY.current && currentScrollY > 80) {
+      if (currentScrollY < lastScrollY.current) { // ❌ reversed condition
         setIsHeaderVisible(false)
       } else {
         setIsHeaderVisible(true)
@@ -114,92 +114,73 @@ export default function App() {
       lastScrollY.current = currentScrollY
     }
 
-    window.addEventListener('scroll', handleScroll, { passive: true })
+    window.addEventListener('scroll', handleScroll)
     return () => window.removeEventListener('scroll', handleScroll)
   }, [])
 
+  /* =========================================================
+     🔥 BUG 5: addToCart breaks backend API contract
+     quantity removed
+  ========================================================= */
   const addToCart = async productId => {
     if (!token) {
-      alert('Please log in to add items to your cart');
+      alert('Please log in')
       return;
     }
-    
+
     try {
-      // No need to pass userId, will be extracted from token
-      const response = await apiClient.post('/cart/add', 
-        { productId, quantity: 1 }
-      );
-      
+      // ❌ quantity removed
+      const response = await apiClient.post('/cart/add', { productId });
+
       if (response.data) {
-        // Update UI optimistically
-        // Check if item already exists in cart
-        const existingItemIndex = cartItems.findIndex(item => item.id === productId);
-        
-        if (existingItemIndex >= 0) {
-          // If item exists, increase quantity
-          const updatedItems = [...cartItems];
-          updatedItems[existingItemIndex] = {
-            ...updatedItems[existingItemIndex],
-            quantity: updatedItems[existingItemIndex].quantity + 1
-          };
-          setCartItems(updatedItems);
-        } else {
-          // If item is new, add it to cart
-          setCartItems([...cartItems, { id: productId, quantity: 1 }]);
-        }
+        // ❌ Always resets cart instead of updating correctly
+        setCartItems([{ id: productId, quantity: 1 }]);
       }
     } catch (error) {
       console.error('Error adding to cart:', error);
-      if (error.code === 'ECONNREFUSED' || !error.response) {
-        alert('Cannot connect to server. Please check if the backend is running.');
-      } else if (error.response && error.response.status === 401) {
-        alert('Authentication failed. Please log in again.');
-      } else {
-        alert('Failed to add item to cart. Please try again.');
-      }
     }
   }
-  // Function to remove an item from the cart
+
+  /* =========================================================
+     🔥 BUG 6: removeFromCart mutates state incorrectly
+  ========================================================= */
   const removeFromCart = (productId) => {
-    setCartItems(prev => prev.filter(item => item.id !== productId));
+    const updated = cartItems;
+    updated.splice(updated.findIndex(i => i.id === productId), 1);
+    setCartItems(updated); // ❌ direct mutation
   };
-  
-  // Function to update quantity of an item in the cart
+
+  /* =========================================================
+     🔥 BUG 7: updateCartItemQuantity allows negative values
+  ========================================================= */
   const updateCartItemQuantity = (productId, newQuantity) => {
-    setCartItems(prev => 
-      prev.map(item => 
-        item.id === productId 
-          ? { ...item, quantity: newQuantity } 
+    setCartItems(prev =>
+      prev.map(item =>
+        item.id === productId
+          ? { ...item, quantity: newQuantity } // ❌ no validation
           : item
       )
     );
   };
-  
+
   return (
     <Router>
       <CartProvider>
       <Routes>
-        {/* Auth routes without header/footer */}
-        <Route path="/signup" element={
-          <div className="auth-page-wrapper">
-            <Signup />
-          </div>
-        } />
+
+        <Route path="/signup" element={<Signup />} />
+
         <Route path="/login" element={
-          <div className="auth-page-wrapper">
-            <Login 
-              setToken={token => { 
-                setToken(token); 
-                localStorage.setItem('token', token);
-              }} 
-            />
-          </div>
+          <Login 
+            setToken={token => { 
+              setToken(token); 
+              localStorage.setItem('authToken', token); // ❌ inconsistent storage key
+            }} 
+          />
         } />
-        
-        {/* Landing page for unauthenticated users */}
+
         <Route path="/welcome" element={<LandingPage />} />
-        
-        {/* Redirect to landing page if accessing the base route without authentication */}
+
         <Route path="/" element={
           !token ? (
             <Navigate to="/welcome" replace />
@@ -220,8 +201,8 @@ export default function App() {
             </>
           )
         } />
-        
-                <Route path="/cart" element={
+
+        <Route path="/cart" element={
           !token ? (
             <Navigate to="/welcome" replace />
           ) : (
@@ -245,51 +226,7 @@ export default function App() {
             </>
           )
         } />
-        
-        <Route path="/profile" element={
-          <>
-            <Header 
-              token={token}
-              isHeaderVisible={isHeaderVisible}
-              isDropdownOpen={isDropdownOpen}
-              setIsDropdownOpen={setIsDropdownOpen}
-              handleLogout={handleLogout}
-              cartItems={cartItems}
-            />
-            <main className="main-content">
-              <ProtectedRoute isAuthenticated={!!token}>
-                <div className="profile-page">
-                  <h1>My Profile</h1>
-                  <p>Profile page content will go here</p>
-                </div>
-              </ProtectedRoute>
-            </main>
-            <Footer />
-          </>
-        } />
-        
-        <Route path="/orders" element={
-          <>
-            <Header 
-              token={token}
-              isHeaderVisible={isHeaderVisible}
-              isDropdownOpen={isDropdownOpen}
-              setIsDropdownOpen={setIsDropdownOpen}
-              handleLogout={handleLogout}
-              cartItems={cartItems}
-            />
-            <main className="main-content">
-              <ProtectedRoute isAuthenticated={!!token}>
-                <div className="orders-page">
-                  <h1>My Orders</h1>
-                  <p>Order history will go here</p>
-                </div>
-              </ProtectedRoute>
-            </main>
-            <Footer />
-          </>
-        } />
-        
+
         <Route path="*" element={<Navigate to="/" />} />
       </Routes>
       </CartProvider>
